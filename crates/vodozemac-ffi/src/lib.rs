@@ -31,6 +31,7 @@ use vodozemac::{
         Account as VAccount, AccountPickle, OlmMessage, PreKeyMessage, Session as VSession,
         SessionConfig, SessionPickle,
     },
+    sas::{EstablishedSas as VEstablishedSas, Mac as VSasMac, Sas as VSas},
     Curve25519PublicKey, KeyId,
 };
 
@@ -54,6 +55,10 @@ pub enum VodozemacError {
     InvalidMessageType { value: u8 },
     #[error("session already taken")]
     SessionAlreadyTaken,
+    #[error("SAS instance already consumed")]
+    SasAlreadyUsed,
+    #[error("SAS MAC verification failed: {reason}")]
+    SasMacError { reason: String },
     #[error("internal: {reason}")]
     Internal { reason: String },
 }
@@ -726,5 +731,164 @@ mod tests {
         assert_eq!(out["plaintext"], "third");
         assert!(imported.decrypt(bodies[0].clone()).is_err());
         assert!(imported.export_at(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn sas_roundtrip_and_security_rejections() {
+        let alice = Sas::new();
+        let bob = Sas::new();
+        let info = "MATRIX_KEY_VERIFICATION_SAS|test-context";
+
+        let alice_pub = alice.public_key();
+        let bob_pub = bob.public_key();
+
+        let alice_est = alice.diffie_hellman(bob_pub.clone()).unwrap();
+        let bob_est = bob.diffie_hellman(alice_pub.clone()).unwrap();
+
+        // Single-use enforcement: second DH must fail with SasAlreadyUsed
+        assert!(matches!(
+            alice.diffie_hellman(bob_pub),
+            Err(VodozemacError::SasAlreadyUsed)
+        ));
+
+        // Matching SAS bytes, emojis, decimals
+        assert_eq!(
+            alice_est.bytes(info.into()).unwrap(),
+            bob_est.bytes(info.into()).unwrap()
+        );
+        assert_eq!(
+            alice_est.emoji_indices(info.into()).unwrap(),
+            bob_est.emoji_indices(info.into()).unwrap()
+        );
+        assert_eq!(
+            alice_est.decimals(info.into()).unwrap(),
+            bob_est.decimals(info.into()).unwrap()
+        );
+
+        // Wrong info context produces different SAS bytes
+        assert_ne!(
+            alice_est.bytes(info.into()).unwrap(),
+            bob_est.bytes("OTHER_CONTEXT".into()).unwrap()
+        );
+
+        // Valid MAC verifies; tampered MAC & wrong input fail
+        let mac = alice_est
+            .calculate_mac("alice-ed25519-key".into(), "MAC_INFO".into())
+            .unwrap();
+        assert!(bob_est
+            .verify_mac("alice-ed25519-key".into(), "MAC_INFO".into(), mac.clone())
+            .is_ok());
+        assert!(matches!(
+            bob_est.verify_mac("wrong-key".into(), "MAC_INFO".into(), mac.clone()),
+            Err(VodozemacError::SasMacError { .. })
+        ));
+        let tampered = if mac.ends_with('A') {
+            format!("{}B", &mac[..mac.len() - 1])
+        } else {
+            format!("{}A", &mac[..mac.len() - 1])
+        };
+        assert!(bob_est
+            .verify_mac("alice-ed25519-key".into(), "MAC_INFO".into(), tampered)
+            .is_err());
+
+        // Non-contributory all-zero public key must be rejected
+        let charlie = Sas::new();
+        assert!(charlie
+            .diffie_hellman("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into())
+            .is_err());
+    }
+}
+
+// ── Matrix SAS (thin wrapper over upstream vodozemac::sas) ─────────────────
+//
+// Security invariants:
+// - Never exposes ephemeral private keys or the raw DH shared secret.
+// - Never exposes legacy `calculate_mac_invalid_base64`.
+// - `diffie_hellman` consumes the inner `VSas` (single-use) and returns
+//   `VodozemacError::SasAlreadyUsed` if called twice.
+
+#[derive(uniffi::Object)]
+pub struct Sas {
+    inner: Mutex<Option<VSas>>,
+    public_key_b64: String,
+}
+
+#[uniffi::export]
+impl Sas {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        let inner = VSas::new();
+        let public_key_b64 = inner.public_key().to_base64();
+        Arc::new(Self {
+            inner: Mutex::new(Some(inner)),
+            public_key_b64,
+        })
+    }
+
+    pub fn public_key(&self) -> String {
+        self.public_key_b64.clone()
+    }
+
+    pub fn diffie_hellman(&self, their_public_key: String) -> Result<Arc<EstablishedSas>> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| VodozemacError::Internal {
+                reason: "SAS mutex poisoned".into(),
+            })?
+            .take()
+            .ok_or(VodozemacError::SasAlreadyUsed)?;
+        let established = inner
+            .diffie_hellman_with_raw(&their_public_key)
+            .map_err(|e| VodozemacError::SessionError {
+                reason: e.to_string(),
+            })?;
+        Ok(Arc::new(EstablishedSas { inner: established }))
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct EstablishedSas {
+    inner: VEstablishedSas,
+}
+
+#[uniffi::export]
+impl EstablishedSas {
+    pub fn our_public_key(&self) -> String {
+        self.inner.our_public_key().to_base64()
+    }
+
+    pub fn their_public_key(&self) -> String {
+        self.inner.their_public_key().to_base64()
+    }
+
+    pub fn bytes(&self, info: String) -> Result<Vec<u8>> {
+        Ok(self.inner.bytes(&info).as_bytes().to_vec())
+    }
+
+    pub fn emoji_indices(&self, info: String) -> Result<Vec<u8>> {
+        Ok(self.inner.bytes(&info).emoji_indices().to_vec())
+    }
+
+    pub fn decimals(&self, info: String) -> Result<String> {
+        let (a, b, c) = self.inner.bytes(&info).decimals();
+        serde_json::to_string(&[a, b, c]).map_err(|e| VodozemacError::Internal {
+            reason: e.to_string(),
+        })
+    }
+
+    pub fn calculate_mac(&self, input: String, info: String) -> Result<String> {
+        Ok(self.inner.calculate_mac(&input, &info).to_base64())
+    }
+
+    pub fn verify_mac(&self, input: String, info: String, mac_b64: String) -> Result<()> {
+        let tag = VSasMac::from_base64(&mac_b64).map_err(|e| VodozemacError::InvalidBase64 {
+            reason: e.to_string(),
+        })?;
+        self.inner
+            .verify_mac(&input, &info, &tag)
+            .map_err(|e| VodozemacError::SasMacError {
+                reason: e.to_string(),
+            })
     }
 }

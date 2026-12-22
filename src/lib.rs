@@ -21,6 +21,7 @@ use vodozemac::{
         Account as VAccount, AccountPickle, OlmMessage, PreKeyMessage, Session as VSession,
         SessionConfig, SessionPickle,
     },
+    sas::{EstablishedSas as VEstablishedSas, Mac as VSasMac, Sas as VSas},
     Curve25519PublicKey, KeyId,
 };
 use wasm_bindgen::prelude::*;
@@ -459,6 +460,102 @@ impl InboundGroupSession {
     pub fn pickle(&self) -> Result<String, JsValue> {
         let p = self.inner.pickle();
         serde_json::to_string(&p).map_err(js_err)
+    }
+}
+
+// ── Matrix SAS (thin wrapper over upstream vodozemac::sas) ─────────────────
+//
+// Security invariants:
+// - Never exposes ephemeral private keys or the raw DH shared secret.
+// - Never exposes legacy `calculate_mac_invalid_base64`.
+// - `diffieHellman` consumes the inner `VSas` (single-use) and returns an
+//   explicit error if called twice.
+
+#[wasm_bindgen]
+pub struct Sas {
+    inner: Option<VSas>,
+    public_key_b64: String,
+}
+
+#[wasm_bindgen]
+impl Sas {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Sas {
+        let inner = VSas::new();
+        let public_key_b64 = inner.public_key().to_base64();
+        Sas {
+            inner: Some(inner),
+            public_key_b64,
+        }
+    }
+
+    /// Ephemeral Curve25519 public key (URL-safe base64, no padding).
+    #[wasm_bindgen(js_name = publicKey)]
+    pub fn public_key(&self) -> String {
+        self.public_key_b64.clone()
+    }
+
+    /// Perform Diffie-Hellman with the peer's Curve25519 public key (base64).
+    /// Consumes this `Sas` instance (cannot be called twice).
+    /// Rejects invalid or non-contributory (e.g. all-zero) public keys.
+    #[wasm_bindgen(js_name = diffieHellman)]
+    pub fn diffie_hellman(&mut self, their_public_key: &str) -> Result<EstablishedSas, JsValue> {
+        let inner = self
+            .inner
+            .take()
+            .ok_or_else(|| JsValue::from_str("SAS instance already consumed"))?;
+        let established = inner
+            .diffie_hellman_with_raw(their_public_key)
+            .map_err(js_err)?;
+        Ok(EstablishedSas { inner: established })
+    }
+}
+
+#[wasm_bindgen]
+pub struct EstablishedSas {
+    inner: VEstablishedSas,
+}
+
+#[wasm_bindgen]
+impl EstablishedSas {
+    #[wasm_bindgen(js_name = ourPublicKey)]
+    pub fn our_public_key(&self) -> String {
+        self.inner.our_public_key().to_base64()
+    }
+
+    #[wasm_bindgen(js_name = theirPublicKey)]
+    pub fn their_public_key(&self) -> String {
+        self.inner.their_public_key().to_base64()
+    }
+
+    /// Returns the 6 raw HKDF-derived SAS bytes for the agreed `info` context.
+    pub fn bytes(&self, info: &str) -> Vec<u8> {
+        self.inner.bytes(info).as_bytes().to_vec()
+    }
+
+    /// Returns the 7 Matrix emoji indices (each 0..=63) for the agreed `info`.
+    #[wasm_bindgen(js_name = emojiIndices)]
+    pub fn emoji_indices(&self, info: &str) -> Vec<u8> {
+        self.inner.bytes(info).emoji_indices().to_vec()
+    }
+
+    /// Returns the 3 Matrix decimal numbers as a JSON array `[d1, d2, d3]`.
+    pub fn decimals(&self, info: &str) -> Result<String, JsValue> {
+        let (a, b, c) = self.inner.bytes(info).decimals();
+        serde_json::to_string(&[a, b, c]).map_err(js_err)
+    }
+
+    /// Computes HMAC-SHA256 MAC (standard base64, never legacy invalid base64).
+    #[wasm_bindgen(js_name = calculateMac)]
+    pub fn calculate_mac(&self, input: &str, info: &str) -> String {
+        self.inner.calculate_mac(input, info).to_base64()
+    }
+
+    /// Constant-time verification of a received base64 MAC.
+    #[wasm_bindgen(js_name = verifyMac)]
+    pub fn verify_mac(&self, input: &str, info: &str, mac_b64: &str) -> Result<(), JsValue> {
+        let tag = VSasMac::from_base64(mac_b64).map_err(js_err)?;
+        self.inner.verify_mac(input, info, &tag).map_err(js_err)
     }
 }
 

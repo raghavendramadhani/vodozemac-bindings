@@ -1,4 +1,3 @@
-
 # Reproducible Linux CI baseline workflow for unmodified upstream
 # Meneleus/vodozemac-bindings at commit 42e4e0c0962adb2c0ff68ff1c9b11ea1601ad531.
 #
@@ -64,7 +63,7 @@ jobs:
           wasm-pack build --target web --release --out-dir pkg-web -- --locked
           wasm-pack build --target nodejs --release --out-dir pkg-node -- --locked
           node scripts/strip-pkg-gitignore.mjs
-      - name: Verify expected WASM outputs exist and are non-empty
+      - name: Verify expected WASM outputs exist, are non-empty, and export SAS APIs
         run: |
           test -s pkg-web/kinsh_vodozemac_wasm_bg.wasm
           test -s pkg-web/kinsh_vodozemac_wasm.js
@@ -72,6 +71,10 @@ jobs:
           test -s pkg-node/kinsh_vodozemac_wasm_bg.wasm
           test -s pkg-node/kinsh_vodozemac_wasm.js
           test -s pkg-node/kinsh_vodozemac_wasm.d.ts
+          grep -q 'export class Sas' pkg-web/kinsh_vodozemac_wasm.d.ts
+          grep -q 'export class EstablishedSas' pkg-web/kinsh_vodozemac_wasm.d.ts
+          grep -q 'export class Sas' pkg-node/kinsh_vodozemac_wasm.d.ts
+          grep -q 'export class EstablishedSas' pkg-node/kinsh_vodozemac_wasm.d.ts
       - name: Run upstream smoke tests and vector verification
         run: npm test
       - name: Generate SHA-256 checksums
@@ -110,13 +113,13 @@ jobs:
             echo "commit=$(git rev-parse HEAD)"
             echo "rustc=$(rustc --version)"
             echo "cargo=$(cargo --version)"
-            echo "cargo-ndk=$(cargo-ndk --version)"
+            echo "cargo-ndk=$(cargo ndk --version || echo unknown)"
             echo "android-ndk=${ANDROID_NDK_VERSION}"
           } | tee android-build-metadata.txt
       - name: Build Android .so for arm64-v8a, armeabi-v7a, x86_64 (--locked)
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
-          cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+          cargo ndk -P 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
             -o rn/android/src/main/jniLibs build -p vodozemac-ffi --release --locked
       - name: Generate Kotlin UniFFI bindings (--locked)
         run: |
@@ -130,6 +133,8 @@ jobs:
           test -s rn/android/src/main/jniLibs/armeabi-v7a/libvodozemac_ffi.so
           test -s rn/android/src/main/jniLibs/x86_64/libvodozemac_ffi.so
           test -s rn/android/src/main/java/com/dtelecom/vodozemac/vodozemac.kt
+          grep -q 'open class Sas' rn/android/src/main/java/com/dtelecom/vodozemac/vodozemac.kt
+          grep -q 'open class EstablishedSas' rn/android/src/main/java/com/dtelecom/vodozemac/vodozemac.kt
           sha256sum \
             rn/android/src/main/jniLibs/arm64-v8a/libvodozemac_ffi.so \
             rn/android/src/main/jniLibs/armeabi-v7a/libvodozemac_ffi.so \
