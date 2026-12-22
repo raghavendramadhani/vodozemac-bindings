@@ -1,1 +1,148 @@
 
+# Reproducible Linux CI baseline workflow for unmodified upstream
+# Meneleus/vodozemac-bindings at commit 42e4e0c0962adb2c0ff68ff1c9b11ea1601ad531.
+#
+# Phase 4.1.3.11B.2: Baseline build ONLY (do NOT add SAS wrappers in this run).
+# No secrets are required. All Cargo commands use --locked against Cargo.lock.
+
+name: vodozemac-sas-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [sas-integration]
+
+env:
+  CARGO_TERM_COLOR: always
+  UPSTREAM_COMMIT: "42e4e0c0962adb2c0ff68ff1c9b11ea1601ad531"
+  RUST_VERSION: "1.85.0"
+  WASM_PACK_VERSION: "0.13.1"
+  CARGO_NDK_VERSION: "3.5.4"
+  ANDROID_NDK_VERSION: "28.2.13676358"
+  EXPECTED_VODOZEMAC_CHECKSUM: "b98bf83c0992966775b8012f194b07b44928996163e5a05b741b43891571ae5b"
+
+jobs:
+  verify-lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify commit SHA and vodozemac 0.10.0 checksum in Cargo.lock
+        run: |
+          echo "commit=$(git rev-parse HEAD)"
+          grep -A 4 'name = "vodozemac"' Cargo.lock | tee /tmp/vodo_entry.txt
+          grep -q 'version = "0.10.0"' /tmp/vodo_entry.txt
+          grep -q "checksum = \"${EXPECTED_VODOZEMAC_CHECKSUM}\"" /tmp/vodo_entry.txt
+          echo "Verified vodozemac 0.10.0 checksum match."
+
+  build-wasm:
+    needs: verify-lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pinned wasm-pack
+        run: cargo install wasm-pack --version "${WASM_PACK_VERSION}" --locked
+      - name: Record toolchain metadata
+        run: |
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            echo "wasm-pack=$(wasm-pack --version)"
+          } | tee wasm-build-metadata.txt
+      - name: Run Rust unit tests (--locked)
+        run: cargo test -p vodozemac-ffi --locked
+      - name: Build Web and Node WASM packages (--locked)
+        run: |
+          wasm-pack build --target web --release --out-dir pkg-web -- --locked
+          wasm-pack build --target nodejs --release --out-dir pkg-node -- --locked
+          node scripts/strip-pkg-gitignore.mjs
+      - name: Verify expected WASM outputs exist and are non-empty
+        run: |
+          test -s pkg-web/kinsh_vodozemac_wasm_bg.wasm
+          test -s pkg-web/kinsh_vodozemac_wasm.js
+          test -s pkg-web/kinsh_vodozemac_wasm.d.ts
+          test -s pkg-node/kinsh_vodozemac_wasm_bg.wasm
+          test -s pkg-node/kinsh_vodozemac_wasm.js
+          test -s pkg-node/kinsh_vodozemac_wasm.d.ts
+      - name: Run upstream smoke tests and vector verification
+        run: npm test
+      - name: Generate SHA-256 checksums
+        run: |
+          sha256sum pkg-web/* pkg-node/* > wasm-sha256.txt
+          cat wasm-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodozemac-baseline-wasm
+          path: |
+            pkg-web
+            pkg-node
+            wasm-build-metadata.txt
+            wasm-sha256.txt
+          retention-days: 14
+
+  build-android:
+    needs: verify-lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "ndk;${{ env.ANDROID_NDK_VERSION }}"
+      - name: Install pinned cargo-ndk
+        run: cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked
+      - name: Record toolchain metadata
+        run: |
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            echo "cargo-ndk=$(cargo-ndk --version)"
+            echo "android-ndk=${ANDROID_NDK_VERSION}"
+          } | tee android-build-metadata.txt
+      - name: Build Android .so for arm64-v8a, armeabi-v7a, x86_64 (--locked)
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          cargo ndk -P 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o rn/android/src/main/jniLibs build -p vodozemac-ffi --release --locked
+      - name: Generate Kotlin UniFFI bindings (--locked)
+        run: |
+          cargo run -p vodozemac-ffi --bin uniffi-bindgen --release --locked -- generate \
+            --library target/aarch64-linux-android/release/libvodozemac_ffi.so \
+            --language kotlin --no-format \
+            --out-dir rn/android/src/main/java
+      - name: Verify all 3 ABI .so libraries and generated Kotlin bindings
+        run: |
+          test -s rn/android/src/main/jniLibs/arm64-v8a/libvodozemac_ffi.so
+          test -s rn/android/src/main/jniLibs/armeabi-v7a/libvodozemac_ffi.so
+          test -s rn/android/src/main/jniLibs/x86_64/libvodozemac_ffi.so
+          test -s rn/android/src/main/java/com/dtelecom/vodozemac/vodozemac.kt
+          sha256sum \
+            rn/android/src/main/jniLibs/arm64-v8a/libvodozemac_ffi.so \
+            rn/android/src/main/jniLibs/armeabi-v7a/libvodozemac_ffi.so \
+            rn/android/src/main/jniLibs/x86_64/libvodozemac_ffi.so \
+            rn/android/src/main/java/com/dtelecom/vodozemac/vodozemac.kt \
+            > android-sha256.txt
+          cat android-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodozemac-baseline-android
+          path: |
+            rn/android/src/main/jniLibs
+            rn/android/src/main/java/com/dtelecom/vodozemac/vodozemac.kt
+            android-build-metadata.txt
+            android-sha256.txt
+          retention-days: 14
