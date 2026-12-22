@@ -119,7 +119,7 @@ jobs:
       - name: Build Android .so for arm64-v8a, armeabi-v7a, x86_64 (--locked)
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
-          cargo ndk -P 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+          cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
             -o rn/android/src/main/jniLibs build -p vodozemac-ffi --release --locked
       - name: Generate Kotlin UniFFI bindings (--locked)
         run: |
